@@ -1,0 +1,259 @@
+name: Build LunchArr APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      source_zip:
+        description: 'Exact ZIP filename in the repository (optional; blank = auto-detect Android source ZIP)'
+        required: false
+        default: ''
+        type: string
+      source_url:
+        description: 'Direct URL to a source ZIP (optional; takes priority over repository ZIP)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lunchr-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  JAVA_VERSION: '17'
+  ANDROID_API: '35'
+  BUILD_TOOLS: '35.0.0'
+  GRADLE_VERSION: '8.9'
+  APP_LABEL: 'LunchArr'
+  APK_NAME: 'LunchArr'
+  APP_VERSION_NAME: '1.0'
+
+jobs:
+  build:
+    name: Build LunchArr 1.0
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-${ANDROID_API}" \
+            "build-tools;${BUILD_TOOLS}"
+
+      - name: Find and extract Android source ZIP (or use project in repository)
+        id: source
+        shell: bash
+        env:
+          INPUT_ZIP: ${{ inputs.source_zip }}
+          INPUT_URL: ${{ inputs.source_url }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/lunchr-source"
+          mkdir -p "$WORK"
+          rm -rf "$WORK"/*
+
+          has_android_project() {
+            find "$1" -type f \( -name settings.gradle -o -name settings.gradle.kts \) \
+              -not -path '*/.gradle/*' -not -path '*/build/*' -print -quit | grep -q .
+          }
+
+          if [[ -n "${INPUT_URL:-}" ]]; then
+            echo 'Downloading source ZIP from source_url...'
+            curl --fail --location --retry 3 --retry-delay 2 \
+              --connect-timeout 20 --max-time 300 \
+              "$INPUT_URL" -o "$RUNNER_TEMP/lunchr-source.zip"
+            unzip -q "$RUNNER_TEMP/lunchr-source.zip" -d "$WORK"
+          else
+            ZIP=''
+            if [[ -n "${INPUT_ZIP:-}" ]]; then
+              ZIP="$(find . -type f -name "$INPUT_ZIP" -not -path './.git/*' -print -quit || true)"
+              [[ -n "$ZIP" ]] || { echo "ERROR: ZIP '$INPUT_ZIP' was not found in the repository."; exit 1; }
+              unzip -Z1 "$ZIP" > "$RUNNER_TEMP/zip-list.txt"
+              grep -Eq '(^|/)settings\.gradle(\.kts)?$' "$RUNNER_TEMP/zip-list.txt" || {
+                echo 'ERROR: Selected ZIP does not contain an Android Gradle project (settings.gradle[.kts]).'
+                exit 1
+              }
+            else
+              while IFS= read -r candidate; do
+                if unzip -Z1 "$candidate" > "$RUNNER_TEMP/zip-list.txt" 2>/dev/null \
+                  && grep -Eq '(^|/)settings\.gradle(\.kts)?$' "$RUNNER_TEMP/zip-list.txt"; then
+                  ZIP="$candidate"
+                  break
+                fi
+              done < <(find . -type f -iname '*.zip' -not -path './.git/*' | sort)
+            fi
+
+            if [[ -n "$ZIP" ]]; then
+              echo "Using source ZIP: $ZIP"
+              unzip -q "$ZIP" -d "$WORK"
+            elif has_android_project "$PWD"; then
+              echo 'No Android source ZIP found; using the checked-out repository.'
+              rsync -a --exclude '.git' --exclude '.gradle' --exclude 'build' ./ "$WORK/"
+            else
+              echo 'ERROR: No Android project ZIP or project files were found.'
+              echo 'Upload the source ZIP to the repository root, or provide source_url.'
+              find . -maxdepth 3 -type f | head -100 || true
+              exit 1
+            fi
+          fi
+
+          # Extract nested ZIP files (up to three levels) only when needed to locate the project.
+          for depth in 1 2 3; do
+            has_android_project "$WORK" && break
+            INNER="$(find "$WORK" -type f -iname '*.zip' -print -quit || true)"
+            [[ -n "$INNER" ]] || break
+            echo "Extracting nested source archive: $INNER"
+            unzip -q "$INNER" -d "$(dirname "$INNER")"
+            rm -f "$INNER"
+          done
+
+          SETTINGS="$(find "$WORK" -type f \( -name settings.gradle -o -name settings.gradle.kts \) \
+            -not -path '*/.gradle/*' -not -path '*/build/*' -print -quit || true)"
+          [[ -n "$SETTINGS" ]] || {
+            echo 'ERROR: settings.gradle or settings.gradle.kts was not found after extraction.'
+            find "$WORK" -maxdepth 5 -type f | head -100 || true
+            exit 1
+          }
+
+          PROJECT_DIR="$(cd "$(dirname "$SETTINGS")" && pwd)"
+          APP_GRADLE=''
+          for candidate in "$PROJECT_DIR/app/build.gradle.kts" "$PROJECT_DIR/app/build.gradle"; do
+            if [[ -f "$candidate" ]]; then APP_GRADLE="$candidate"; break; fi
+          done
+          [[ -n "$APP_GRADLE" ]] || {
+            echo 'ERROR: app/build.gradle(.kts) was not found. The ZIP may not be a complete Android app project.'
+            exit 1
+          }
+
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Android project selected: $PROJECT_DIR"
+          echo "App Gradle file: $APP_GRADLE"
+
+      - name: Configure app name and version
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          APP_GRADLE=''
+          for candidate in app/build.gradle.kts app/build.gradle; do
+            if [[ -f "$candidate" ]]; then APP_GRADLE="$candidate"; break; fi
+          done
+          [[ -n "$APP_GRADLE" ]] || { echo 'ERROR: app Gradle file missing.'; exit 1; }
+
+          # Set versionCode to this run number and versionName to exactly 1.0.
+          if [[ "$APP_GRADLE" == *.kts ]]; then
+            sed -i -E "s/versionCode[[:space:]]*=[[:space:]]*[0-9]+/versionCode = ${GITHUB_RUN_NUMBER}/" "$APP_GRADLE"
+            if grep -Eq 'versionName[[:space:]]*=' "$APP_GRADLE"; then
+              sed -i -E 's/versionName[[:space:]]*=[[:space:]]*"[^"]*"/versionName = "1.0"/' "$APP_GRADLE"
+            else
+              sed -i -E "s/versionCode = ${GITHUB_RUN_NUMBER}/versionCode = ${GITHUB_RUN_NUMBER}; versionName = \"1.0\"/" "$APP_GRADLE"
+            fi
+          else
+            sed -i -E "s/versionCode[[:space:]]+[0-9]+/versionCode ${GITHUB_RUN_NUMBER}/" "$APP_GRADLE"
+            if grep -Eq 'versionName[[:space:]]+' "$APP_GRADLE"; then
+              sed -i -E 's/versionName[[:space:]]+"[^"]*"/versionName "1.0"/' "$APP_GRADLE"
+            else
+              sed -i -E "s/versionCode ${GITHUB_RUN_NUMBER}/versionCode ${GITHUB_RUN_NUMBER}; versionName \"1.0\"/" "$APP_GRADLE"
+            fi
+          fi
+
+          # Force launcher label to LunchArr, whether the manifest uses a literal or a resource.
+          MANIFEST='app/src/main/AndroidManifest.xml'
+          if [[ -f "$MANIFEST" ]]; then
+            if grep -q 'android:label=' "$MANIFEST"; then
+              sed -i -E "s/android:label=\"[^\"]*\"/android:label=\"${APP_LABEL}\"/" "$MANIFEST"
+            else
+              sed -i "s#<application#<application android:label=\"${APP_LABEL}\"#" "$MANIFEST"
+            fi
+          else
+            echo 'ERROR: app/src/main/AndroidManifest.xml not found.'
+            exit 1
+          fi
+
+          echo '--- App version configuration ---'
+          grep -E 'applicationId|versionCode|versionName|compileSdk' "$APP_GRADLE" || true
+          grep -o 'android:label="[^"]*"' "$MANIFEST" || true
+
+      - name: Build debug APK
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --version
+          gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Run unit tests (if configured)
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        continue-on-error: true
+        shell: bash
+        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Collect APK and build information
+        if: success()
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$(find app/build/outputs/apk -type f -name '*.apk' -print -quit || true)"
+          [[ -n "$APK" ]] || { echo 'ERROR: Build succeeded but no APK was found.'; exit 1; }
+          mkdir -p "$RUNNER_TEMP/lunchr-output"
+          cp "$APK" "$RUNNER_TEMP/lunchr-output/${APK_NAME}.apk"
+          {
+            echo "App: ${APP_LABEL}"
+            echo "Version: ${APP_VERSION_NAME}"
+            echo "Version code: ${GITHUB_RUN_NUMBER}"
+            echo "Source commit: ${GITHUB_SHA}"
+            echo "Built by workflow run: ${GITHUB_RUN_ID}"
+            echo "Original APK path: ${APK}"
+          } > "$RUNNER_TEMP/lunchr-output/BUILD_INFO.txt"
+          ls -lh "$RUNNER_TEMP/lunchr-output"
+
+      - name: Upload APK artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LunchArr-v1.0-${{ github.run_number }}
+          path: ${{ runner.temp }}/lunchr-output/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LunchArr-test-reports-${{ github.run_number }}
+          path: |
+            ${{ steps.source.outputs.project_dir }}/app/build/reports/tests
+            ${{ steps.source.outputs.project_dir }}/app/build/test-results
+          if-no-files-found: ignore
+          retention-days: 14
